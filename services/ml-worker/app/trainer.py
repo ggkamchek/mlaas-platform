@@ -285,6 +285,53 @@ def _build_metrics(comparison, task_type: TaskType, config: TrainingConfig) -> d
     return {"primary_metric": primary, "scores": scores}
 
 
+HIGH_CARDINALITY_RATIO = 0.5
+HIGH_CARDINALITY_ABS = 50
+
+
+def _drop_high_cardinality(
+    df: pd.DataFrame, features: list[str]
+) -> tuple[list[str], list[str]]:
+    """Drop identifier-like categorical features before setup().
+
+    PyCaret routes categorical columns that are neither binary (ordinal) nor
+    low-cardinality (one-hot) into target encoding, which cannot be exported to
+    ONNX and leaks the target. Identifiers such as ``customer_id`` fall into that
+    bucket, so we drop them and keep the remaining feature set exportable.
+    """
+    kept: list[str] = []
+    dropped: list[str] = []
+    row_count = max(len(df), 1)
+    for column in features:
+        series = df[column]
+        is_numeric = pd.api.types.is_numeric_dtype(series)
+        if is_numeric:
+            kept.append(column)
+            continue
+        unique = int(series.nunique(dropna=True))
+        if unique > HIGH_CARDINALITY_ABS and unique / row_count > HIGH_CARDINALITY_RATIO:
+            dropped.append(column)
+        else:
+            kept.append(column)
+    return kept, dropped
+
+
+def _resolve_classes(pipeline, estimator) -> list:
+    """Return class labels in estimator index order.
+
+    PyCaret adds a ``label_encoding`` step only for non-numeric targets. When the
+    target is already numeric, fall back to the estimator's ``classes_``.
+    """
+    steps = dict(pipeline.steps)
+    encoder = steps.get("label_encoding")
+    if encoder is not None:
+        return list(encoder.transformer.classes_)
+    classes = getattr(estimator, "classes_", None)
+    if classes is None:
+        raise TrainingError("Unable to resolve classification class labels")
+    return list(classes)
+
+
 def _read_csv(raw: bytes) -> pd.DataFrame:
     for encoding in ("utf-8", "latin-1"):
         try:
@@ -324,8 +371,13 @@ def train_and_export(raw_csv: bytes, payload: TrainJobPayload) -> dict:
             continue
         supported.append(column)
     features = supported
+
+    features, dropped = _drop_high_cardinality(df, features)
     if not features:
-        raise TrainingError("No usable feature columns found")
+        raise TrainingError(
+            "No usable feature columns found after dropping identifier-like "
+            f"columns: {dropped}"
+        )
 
     if task_type == TaskType.REGRESSION:
         df[target] = pd.to_numeric(df[target], errors="raise")
@@ -374,7 +426,7 @@ def train_and_export(raw_csv: bytes, payload: TrainJobPayload) -> dict:
             raise TrainingError(
                 "ONNX Runtime predictions diverge from PyCaret/trained model"
             )
-        classes = list(dict(pipeline.steps)["label_encoding"].transformer.classes_)
+        classes = _resolve_classes(pipeline, estimator)
         class_labels = {str(i): str(c) for i, c in enumerate(classes)}
     else:
         estimator_pred = np.asarray(estimator.predict(matrix)).reshape(-1)
